@@ -862,7 +862,7 @@ def get_market_trades_via_data_api(
         resp = requests.get(
             f"{DATA_API_BASE}/trades",
             params={
-                "market": condition_id,
+                "conditionId": condition_id,
                 "limit": this_limit,
                 "offset": offset,
             },
