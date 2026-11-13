@@ -866,9 +866,9 @@ def get_market_trades_via_data_api(
     page_size = max(1, min(page_size, 1000))
     raw_trades: list[dict] = []
     cursor = None
-    trade_count = 0
 
-    while trade_count < DATA_API_MAX_OFFSET:
+    # Fetch all trades using cursor-based pagination (no limit with v2 API)
+    while True:
         params = {
             "conditionId": condition_id,
             "limit": page_size,
@@ -905,13 +905,12 @@ def get_market_trades_via_data_api(
             break
 
         raw_trades.extend(trades)
-        trade_count += len(trades)
         _log(
             verbose,
             f"[data-api] fetched {len(raw_trades)} trades total",
         )
 
-        # Check for next cursor
+        # Check for next cursor - if not present, we've reached the end
         if isinstance(page, dict) and page.get("next_cursor"):
             cursor = page["next_cursor"]
         else:
