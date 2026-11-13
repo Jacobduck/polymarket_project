@@ -39,7 +39,7 @@ SUBGRAPH_URL = (
 #: subgraph above is stale or unavailable. Each ``/trades`` record is the
 #: per-user view of one fill (the maker's counterparty is not exposed), so
 #: events synthesized from this source carry a placeholder maker wallet.
-DATA_API_BASE = "https://data-api.polymarket.com"
+DATA_API_BASE = "https://data-api.polymarket.com/v2"
 
 #: The Data API caps pagination at this offset (a server-side limit, not a
 #: client choice). Only the most recent ~3000 trades per market are reachable.
@@ -870,6 +870,11 @@ def get_market_trades_via_data_api(
         )
         resp.raise_for_status()
         page = resp.json()
+
+        # v2 API may wrap trades in a "data" field
+        if isinstance(page, dict) and "data" in page:
+            page = page["data"]
+
         if isinstance(page, dict) and "error" in page:
             _log(verbose, f"[data-api] stopped at offset={offset}: {page['error']}")
             break
