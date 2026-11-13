@@ -855,17 +855,20 @@ def get_market_trades_via_data_api(
 
     page_size = max(1, min(page_size, 1000))
     raw_trades: list[dict] = []
-    offset = 0
-    while offset < DATA_API_MAX_OFFSET:
-        remaining = DATA_API_MAX_OFFSET - offset
-        this_limit = min(page_size, remaining)
+    cursor = None
+    trade_count = 0
+
+    while trade_count < DATA_API_MAX_OFFSET:
+        params = {
+            "conditionId": condition_id,
+            "limit": page_size,
+        }
+        if cursor:
+            params["cursor"] = cursor
+
         resp = requests.get(
             f"{DATA_API_BASE}/trades",
-            params={
-                "conditionId": condition_id,
-                "limit": this_limit,
-                "offset": offset,
-            },
+            params=params,
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -876,17 +879,32 @@ def get_market_trades_via_data_api(
             page = page["data"]
 
         if isinstance(page, dict) and "error" in page:
-            _log(verbose, f"[data-api] stopped at offset={offset}: {page['error']}")
+            _log(verbose, f"[data-api] stopped: {page['error']}")
             break
-        if not page:
+
+        # Extract trades list from response
+        trades = []
+        if isinstance(page, dict):
+            trades = page.get("trades", []) if "trades" in page else page.get("data", [])
+        elif isinstance(page, list):
+            trades = page
+        else:
             break
-        raw_trades.extend(page)
+
+        if not trades:
+            break
+
+        raw_trades.extend(trades)
+        trade_count += len(trades)
         _log(
             verbose,
-            f"[data-api] fetched {len(raw_trades)} trades (offset={offset})",
+            f"[data-api] fetched {len(raw_trades)} trades total",
         )
-        offset += len(page)
-        if len(page) < this_limit:
+
+        # Check for next cursor
+        if isinstance(page, dict) and page.get("next_cursor"):
+            cursor = page["next_cursor"]
+        else:
             break
 
     return [_data_api_trade_to_orderfilled_event(t) for t in raw_trades]
