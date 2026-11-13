@@ -775,14 +775,24 @@ def _data_api_trade_to_orderfilled_event(t: dict) -> dict:
     maker as :data:`DATA_API_PLACEHOLDER_WALLET`. Token + cash amounts use
     the 6-decimal scaling Polymarket applies on-chain (matching what the
     subgraph emits).
+
+    Handles both v1 (camelCase) and v2 (snake_case) API response formats.
     """
-    proxy = str(t["proxyWallet"]).lower()
-    side = str(t["side"]).upper()
-    asset = str(t["asset"])
-    size = float(t["size"])
-    price = float(t["price"])
-    ts = int(t["timestamp"])
-    tx_hash = str(t["transactionHash"])
+    # Handle both v1 (camelCase) and v2 (snake_case) field names
+    proxy = str(t.get("proxyWallet") or t.get("proxy_wallet", "")).lower()
+    side = str(t.get("side", "")).upper()
+    asset = str(t.get("asset") or t.get("token_id", ""))
+    size = float(t.get("size", 0))
+    price = float(t.get("price", 0))
+    ts = int(t.get("timestamp", 0))
+    tx_hash = str(t.get("transactionHash") or t.get("transaction_hash", ""))
+
+    if not all([proxy, side, asset, size, price, ts, tx_hash]):
+        raise KeyError(
+            f"Missing required fields. Got: proxy={proxy}, side={side}, "
+            f"asset={asset}, size={size}, price={price}, ts={ts}, tx_hash={tx_hash}. "
+            f"Available fields: {list(t.keys())}"
+        )
 
     token_amt_raw = round(size * 1_000_000)
     cash_amt_raw = round(size * price * 1_000_000)
