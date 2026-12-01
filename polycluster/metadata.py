@@ -48,10 +48,18 @@ ETHERSCAN_V2_BASE = "https://api.etherscan.io/v2/api"
 POLYGON_CHAIN_ID = 137
 USDC_POLYGON = "0x2791bca1f2de4661ed88a30c99a7a9449aa84174"
 
-# The data-api /activity endpoint rejects offset > 3000 with HTTP 400,
-# mirroring the /trades endpoint. Wallets with more activity get
-# truncated at the oldest end.
-DATA_API_MAX_OFFSET = 3_000
+# Data API v1 was retired (HTTP 410); v2 /activity pages with a cursor
+# and returns snake_case fields. Rename them to the v1 camelCase names
+# the rest of this module was written against.
+V2_ACTIVITY_RENAMES = {
+    "usdc_size": "usdcSize",
+    "outcome_index": "outcomeIndex",
+    "transaction_hash": "transactionHash",
+    "token_id": "asset",
+    "condition_id": "conditionId",
+    "proxy_wallet": "proxyWallet",
+    "event_slug": "eventSlug",
+}
 DATA_API_ACTIVITY_CAP = 10_000
 FUNDER_SIBLING_CAP = 1_000
 
@@ -68,21 +76,26 @@ def get_wallet_activity(
     types: tuple[str, ...] = ("TRADE", "REDEEM"),
     page_size: int = 500,
     max_rows: int = DATA_API_ACTIVITY_CAP,
+    end_ts: int | None = None,
     timeout: float = 30.0,
     verbose: bool = False,
     cache_dir: Path | str | None = DEFAULT_CACHE_DIR,
 ) -> pd.DataFrame:
     """Pull all of a wallet's activity rows from the Polymarket data-api.
 
-    The data-api ``/activity`` endpoint returns TRADE and REDEEM rows
-    newest-first. This wrapper paginates until either the endpoint runs
-    out, ``max_rows`` is hit, or pagination plateaus.
+    The data-api v2 ``/activity`` endpoint returns TRADE and REDEEM rows
+    newest-first. This wrapper follows ``pagination.next_cursor`` until
+    either the endpoint runs out or ``max_rows`` is hit.
 
     Args:
         wallet: 0x-prefixed wallet address (case-insensitive).
         types: Activity types to keep. Default ``("TRADE", "REDEEM")``.
         page_size: Per-request page size (capped to 1000 by the API).
         max_rows: Stop paginating once this many ROWS have been kept.
+        end_ts: If set, only rows with ``timestamp <= end_ts`` (the API's
+            ``end`` filter). Used to reach a heavy wallet's history before
+            a given time when the newest ``max_rows`` rows don't go back
+            that far.
         timeout: HTTP timeout per request.
         verbose: If True, print pagination progress.
         cache_dir: Directory for the per-wallet parquet cache. Pass None
@@ -99,41 +112,43 @@ def get_wallet_activity(
 
     cache_path: Path | None = None
     if cache_dir is not None:
-        cache_path = Path(cache_dir) / f"activity_{wallet}.parquet"
+        suffix = f"_end{int(end_ts)}" if end_ts is not None else ""
+        cache_path = Path(cache_dir) / f"activity_{wallet}{suffix}.parquet"
         if cache_path.exists():
             return pd.read_parquet(cache_path)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
 
     rows: list[dict] = []
-    offset = 0
-    while len(rows) < max_rows and offset < DATA_API_MAX_OFFSET:
-        remaining = DATA_API_MAX_OFFSET - offset
-        this_limit = min(page_size, remaining)
+    cursor = None
+    while len(rows) < max_rows:
+        params = {"user": wallet, "limit": page_size}
+        if end_ts is not None:
+            params["end"] = int(end_ts)
+        if cursor:
+            params["cursor"] = cursor
         resp = requests.get(
-            f"{DATA_API_BASE}/activity",
-            params={"user": wallet, "limit": this_limit, "offset": offset},
+            f"{DATA_API_BASE}/v2/activity",
+            params=params,
             timeout=timeout,
         )
-        if resp.status_code == 400:
-            # Past the offset cap; data-api returns 400.
-            if verbose:
-                print(f"[activity] stopped at offset={offset}: HTTP 400")
-            break
         resp.raise_for_status()
-        page = resp.json()
-        if isinstance(page, dict) and "error" in page:
+        # v2 response: {"data": [...rows], "pagination": {"has_more", "next_cursor", ...}}
+        payload = resp.json()
+        if "error" in payload:
             if verbose:
-                print(f"[activity] stopped at offset={offset}: {page['error']}")
+                print(f"[activity] stopped: {payload['error']}")
             break
+        page = payload.get("data") or []
         if not page:
             break
         for row in page:
             if row.get("type") in types:
-                rows.append(row)
+                rows.append({V2_ACTIVITY_RENAMES.get(k, k): v for k, v in row.items()})
         if verbose:
-            print(f"[activity] offset={offset}, page={len(page)}, kept={len(rows)}")
-        offset += len(page)
-        if len(page) < this_limit:
+            print(f"[activity] page={len(page)}, kept={len(rows)}")
+        pagination = payload.get("pagination") or {}
+        cursor = pagination.get("next_cursor")
+        if not (pagination.get("has_more") and cursor):
             break
 
     df = pd.DataFrame(rows)
@@ -185,12 +200,27 @@ def _polygonscan_get(api_key: str, **params) -> dict:
     return payload
 
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPLORER_KEY_NAMES = ("POLYGONSCAN_API_KEY", "ETHERSCAN_API_KEY")
+
+
 def _resolve_api_key(api_key: str | None) -> str | None:
+    """Explicit key, else ``POLYGONSCAN_API_KEY``/``ETHERSCAN_API_KEY`` from
+    the environment, else the same names from the repo ``.env``."""
     if api_key:
         return api_key
-    return os.environ.get("POLYGONSCAN_API_KEY") or os.environ.get(
-        "ETHERSCAN_API_KEY"
-    )
+    for name in EXPLORER_KEY_NAMES:
+        if os.environ.get(name):
+            return os.environ[name]
+    env_file = REPO_ROOT / ".env"
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            for name in EXPLORER_KEY_NAMES:
+                if line.strip().startswith(f"{name}="):
+                    key = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if key:
+                        return key
+    return None
 
 
 def get_wallet_first_usdc_deposit(
@@ -444,9 +474,9 @@ def compute_metadata_features(
     it explicitly via ``as_of_ts`` (recommended — read from the cached
     market pickle's ``parsed['wallet_trades']`` so the value is exact
     even for high-volume wallets whose data-api activity gets truncated
-    at the 3,000 offset cap). If omitted, the function falls back to
+    at ``max_rows``). If omitted, the function falls back to
     deriving it from the wallet's data-api activity, which can fail
-    when the on-market trades are older than the cap.
+    when the on-market trades are older than that cutoff.
 
     The returned dict always contains every key in
     :data:`METADATA_FEATURE_COLUMNS`, plus ``as_of_ts``, ``funder``, and
@@ -497,12 +527,30 @@ def compute_metadata_features(
         if on_market.empty:
             raise ValueError(
                 f"wallet {wallet} has no TRADE activity on {market_slug!r} "
-                f"in its data-api activity (may be truncated at offset cap)"
+                f"in its data-api activity (may be truncated at max_rows)"
             )
         as_of_ts = int(on_market["timestamp"].min())
     else:
         as_of_ts = int(as_of_ts)
     out["as_of_ts"] = as_of_ts
+
+    # The data-api returns the newest ``DATA_API_ACTIVITY_CAP`` rows. For a
+    # heavy wallet those can all postdate as_of_ts, which would make the
+    # wallet look brand new (n_markets_traded=0, is_first_market=0, ...).
+    # In that case fetch the pre-entry history explicitly and merge it in.
+    out["pre_history_truncated"] = False
+    if (
+        not activity.empty
+        and len(activity) >= DATA_API_ACTIVITY_CAP
+        and activity["timestamp"].min() > as_of_ts
+    ):
+        before = get_wallet_activity(wallet, end_ts=as_of_ts, cache_dir=cache_dir)
+        out["pre_history_truncated"] = len(before) >= DATA_API_ACTIVITY_CAP
+        activity = (
+            pd.concat([before, activity], ignore_index=True)
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
 
     if activity.empty or "timestamp" not in activity.columns:
         pre = activity.iloc[0:0]

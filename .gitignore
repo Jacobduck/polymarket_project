@@ -8,3 +8,5 @@ __pycache__/
 .ipynb_checkpoints/
 .DS_Store
 .claude/
+# Secrets (API keys) — never commit
+.env

@@ -41,10 +41,6 @@ SUBGRAPH_URL = (
 #: events synthesized from this source carry a placeholder maker wallet.
 DATA_API_BASE = "https://data-api.polymarket.com/v2"
 
-#: The Data API caps pagination at this offset (a server-side limit, not a
-#: client choice). Only the most recent ~3000 trades per market are reachable.
-DATA_API_MAX_OFFSET = 3000
-
 #: Synthetic maker wallet stamped on events recovered from the Data API.
 #: Surfaces in :func:`parse_orderfilled_events`'s ``wallet_trades`` dict as a
 #: phantom wallet that owns one half of every trade — harmless as long as
@@ -837,13 +833,10 @@ def get_market_trades_via_data_api(
     consume the result unchanged. Intended as a fallback when the Goldsky
     subgraph is stale.
 
-    Two limitations vs. the subgraph fetcher:
-
-    * The Data API caps pagination at offset
-      :data:`DATA_API_MAX_OFFSET` (3000). Markets with more than that many
-      trades are silently truncated to the most recent 3000.
-    * Each fill yields one record (the user's view), so counterparty
-      wallets and ``role="maker"`` trade records are not recovered.
+    The v2 endpoint pages with a cursor, so the full trade history is
+    reachable. The limitation vs. the subgraph / Goldsky Feeds data is that
+    each fill yields one record (the taker's view), so counterparty
+    wallets and ``role="maker"`` trade records are not recovered.
 
     Args:
         market: A :class:`~polycluster.markets.Market` or slug string.
@@ -882,25 +875,14 @@ def get_market_trades_via_data_api(
             timeout=timeout,
         )
         resp.raise_for_status()
-        page = resp.json()
+        payload = resp.json()
 
-        # v2 API may wrap trades in a "data" field
-        if isinstance(page, dict) and "data" in page:
-            page = page["data"]
-
-        if isinstance(page, dict) and "error" in page:
-            _log(verbose, f"[data-api] stopped: {page['error']}")
+        # v2 response: {"data": [...trades], "pagination": {"has_more", "next_cursor", ...}}
+        if "error" in payload:
+            _log(verbose, f"[data-api] stopped: {payload['error']}")
             break
 
-        # Extract trades list from response
-        trades = []
-        if isinstance(page, dict):
-            trades = page.get("trades", []) if "trades" in page else page.get("data", [])
-        elif isinstance(page, list):
-            trades = page
-        else:
-            break
-
+        trades = payload.get("data") or []
         if not trades:
             break
 
@@ -910,10 +892,9 @@ def get_market_trades_via_data_api(
             f"[data-api] fetched {len(raw_trades)} trades total",
         )
 
-        # Check for next cursor - if not present, we've reached the end
-        if isinstance(page, dict) and page.get("next_cursor"):
-            cursor = page["next_cursor"]
-        else:
+        pagination = payload.get("pagination") or {}
+        cursor = pagination.get("next_cursor")
+        if not (pagination.get("has_more") and cursor):
             break
 
     return [_data_api_trade_to_orderfilled_event(t) for t in raw_trades]

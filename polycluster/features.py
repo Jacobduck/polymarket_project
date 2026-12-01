@@ -121,22 +121,52 @@ def _nearest_price_at_time(history_df: pd.DataFrame, ts: float) -> float:
     return row.loc[0, "yes_price"]
 
 
+#: (raw timestamps, raw prices, sorted timestamps, sorted prices) of the
+#: last history passed to :func:`_sorted_history`.
+_SORTED_HISTORY_CACHE: tuple | None = None
+
+
+def _sorted_history(history_df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """``(timestamp, yes_price)`` arrays as ordered by ``sort_values("timestamp")``.
+
+    The markout loops look prices up in the same history thousands of
+    times, so the last sort is cached. The cache is keyed on the column
+    contents, and equal input sorts to the same order, so results match
+    sorting on every call.
+    """
+    global _SORTED_HISTORY_CACHE
+    ts = history_df["timestamp"].to_numpy()
+    px = history_df["yes_price"].to_numpy()
+    c = _SORTED_HISTORY_CACHE
+    if (
+        c is not None
+        and len(c[0]) == len(ts)
+        and np.array_equal(c[0], ts)
+        and np.array_equal(c[1], px, equal_nan=True)
+    ):
+        return c[2], c[3]
+    hist = history_df[["timestamp", "yes_price"]].sort_values("timestamp")
+    sorted_ts, sorted_px = hist["timestamp"].to_numpy(), hist["yes_price"].to_numpy()
+    _SORTED_HISTORY_CACHE = (ts.copy(), px.copy(), sorted_ts, sorted_px)
+    return sorted_ts, sorted_px
+
+
 def _price_at_or_after(history_df: pd.DataFrame, ts: float) -> float:
     """YES price at the first history row with ``timestamp >= ts``."""
-    hist = history_df.sort_values("timestamp").reset_index(drop=True)
-    idx = hist["timestamp"].searchsorted(ts, side="left")
-    if idx >= len(hist):
-        return hist.iloc[-1]["yes_price"]
-    return hist.iloc[idx]["yes_price"]
+    hist_ts, hist_px = _sorted_history(history_df)
+    idx = hist_ts.searchsorted(ts, side="left")
+    if idx >= len(hist_ts):
+        return hist_px[-1]
+    return hist_px[idx]
 
 
 def _price_at_or_before(history_df: pd.DataFrame, ts: float) -> float:
     """YES price at the last history row with ``timestamp <= ts``."""
-    hist = history_df.sort_values("timestamp").reset_index(drop=True)
-    idx = hist["timestamp"].searchsorted(ts, side="right") - 1
+    hist_ts, hist_px = _sorted_history(history_df)
+    idx = hist_ts.searchsorted(ts, side="right") - 1
     if idx < 0:
-        return hist.iloc[0]["yes_price"]
-    return hist.iloc[idx]["yes_price"]
+        return hist_px[0]
+    return hist_px[idx]
 
 
 def _safe_time_position(
@@ -453,8 +483,15 @@ def detect_major_move(
         ``major_move_future_price``, ``major_move_delta``.
     """
     hist = _prep_history(history_df).copy()
-    future_ts = hist["timestamp"] + lookahead_sec
-    hist["future_price"] = [_price_at_or_after(hist, ts) for ts in future_ts]
+    future_ts = (hist["timestamp"] + lookahead_sec).to_numpy()
+    # Vectorized _price_at_or_after: sort once (same sort, so same tie
+    # order) instead of once per row, which was O(n^2 log n).
+    lookup = hist.sort_values("timestamp").reset_index(drop=True)
+    if len(lookup):
+        idx = lookup["timestamp"].to_numpy().searchsorted(future_ts, side="left")
+        hist["future_price"] = lookup["yes_price"].to_numpy()[np.minimum(idx, len(lookup) - 1)]
+    else:
+        hist["future_price"] = np.nan
     hist["delta"] = hist["future_price"] - hist["yes_price"]
 
     mask = (
