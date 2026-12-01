@@ -39,11 +39,7 @@ SUBGRAPH_URL = (
 #: subgraph above is stale or unavailable. Each ``/trades`` record is the
 #: per-user view of one fill (the maker's counterparty is not exposed), so
 #: events synthesized from this source carry a placeholder maker wallet.
-DATA_API_BASE = "https://data-api.polymarket.com"
-
-#: The Data API caps pagination at this offset (a server-side limit, not a
-#: client choice). Only the most recent ~3000 trades per market are reachable.
-DATA_API_MAX_OFFSET = 3000
+DATA_API_BASE = "https://data-api.polymarket.com/v2"
 
 #: Synthetic maker wallet stamped on events recovered from the Data API.
 #: Surfaces in :func:`parse_orderfilled_events`'s ``wallet_trades`` dict as a
@@ -775,14 +771,24 @@ def _data_api_trade_to_orderfilled_event(t: dict) -> dict:
     maker as :data:`DATA_API_PLACEHOLDER_WALLET`. Token + cash amounts use
     the 6-decimal scaling Polymarket applies on-chain (matching what the
     subgraph emits).
+
+    Handles both v1 (camelCase) and v2 (snake_case) API response formats.
     """
-    proxy = str(t["proxyWallet"]).lower()
-    side = str(t["side"]).upper()
-    asset = str(t["asset"])
-    size = float(t["size"])
-    price = float(t["price"])
-    ts = int(t["timestamp"])
-    tx_hash = str(t["transactionHash"])
+    # Handle both v1 (camelCase) and v2 (snake_case) field names
+    proxy = str(t.get("proxyWallet") or t.get("proxy_wallet", "")).lower()
+    side = str(t.get("side", "")).upper()
+    asset = str(t.get("asset") or t.get("token_id", ""))
+    size = float(t.get("size", 0))
+    price = float(t.get("price", 0))
+    ts = int(t.get("timestamp", 0))
+    tx_hash = str(t.get("transactionHash") or t.get("transaction_hash", ""))
+
+    if not all([proxy, side, asset, size, price, ts, tx_hash]):
+        raise KeyError(
+            f"Missing required fields. Got: proxy={proxy}, side={side}, "
+            f"asset={asset}, size={size}, price={price}, ts={ts}, tx_hash={tx_hash}. "
+            f"Available fields: {list(t.keys())}"
+        )
 
     token_amt_raw = round(size * 1_000_000)
     cash_amt_raw = round(size * price * 1_000_000)
@@ -827,13 +833,10 @@ def get_market_trades_via_data_api(
     consume the result unchanged. Intended as a fallback when the Goldsky
     subgraph is stale.
 
-    Two limitations vs. the subgraph fetcher:
-
-    * The Data API caps pagination at offset
-      :data:`DATA_API_MAX_OFFSET` (3000). Markets with more than that many
-      trades are silently truncated to the most recent 3000.
-    * Each fill yields one record (the user's view), so counterparty
-      wallets and ``role="maker"`` trade records are not recovered.
+    The v2 endpoint pages with a cursor, so the full trade history is
+    reachable. The limitation vs. the subgraph / Goldsky Feeds data is that
+    each fill yields one record (the taker's view), so counterparty
+    wallets and ``role="maker"`` trade records are not recovered.
 
     Args:
         market: A :class:`~polycluster.markets.Market` or slug string.
@@ -855,33 +858,43 @@ def get_market_trades_via_data_api(
 
     page_size = max(1, min(page_size, 1000))
     raw_trades: list[dict] = []
-    offset = 0
-    while offset < DATA_API_MAX_OFFSET:
-        remaining = DATA_API_MAX_OFFSET - offset
-        this_limit = min(page_size, remaining)
+    cursor = None
+
+    # Fetch all trades using cursor-based pagination (no limit with v2 API)
+    while True:
+        params = {
+            "conditionId": condition_id,
+            "limit": page_size,
+        }
+        if cursor:
+            params["cursor"] = cursor
+
         resp = requests.get(
             f"{DATA_API_BASE}/trades",
-            params={
-                "market": condition_id,
-                "limit": this_limit,
-                "offset": offset,
-            },
+            params=params,
             timeout=timeout,
         )
         resp.raise_for_status()
-        page = resp.json()
-        if isinstance(page, dict) and "error" in page:
-            _log(verbose, f"[data-api] stopped at offset={offset}: {page['error']}")
+        payload = resp.json()
+
+        # v2 response: {"data": [...trades], "pagination": {"has_more", "next_cursor", ...}}
+        if "error" in payload:
+            _log(verbose, f"[data-api] stopped: {payload['error']}")
             break
-        if not page:
+
+        trades = payload.get("data") or []
+        if not trades:
             break
-        raw_trades.extend(page)
+
+        raw_trades.extend(trades)
         _log(
             verbose,
-            f"[data-api] fetched {len(raw_trades)} trades (offset={offset})",
+            f"[data-api] fetched {len(raw_trades)} trades total",
         )
-        offset += len(page)
-        if len(page) < this_limit:
+
+        pagination = payload.get("pagination") or {}
+        cursor = pagination.get("next_cursor")
+        if not (pagination.get("has_more") and cursor):
             break
 
     return [_data_api_trade_to_orderfilled_event(t) for t in raw_trades]

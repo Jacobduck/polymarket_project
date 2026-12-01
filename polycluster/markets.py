@@ -17,7 +17,6 @@ import requests
 
 GAMMA_API_BASE = "https://gamma-api.polymarket.com"
 DATA_API_BASE = "https://data-api.polymarket.com"
-DATA_API_MAX_OFFSET = 3000
 
 
 def _normalize_token_ids(token_ids: list | str) -> list[str]:
@@ -203,15 +202,12 @@ def get_markets_traded_by_wallet(
 ) -> list[str]:
     """Return the deduped list of market slugs a wallet has traded in.
 
-    Queries Polymarket's Data API ``/trades`` endpoint filtered by
+    Queries Polymarket's Data API v2 ``/trades`` endpoint filtered by
     ``user=<wallet_address>`` and collects the ``slug`` field of every
-    trade record. Slugs are returned in the order they are first seen
+    trade record, following ``pagination.next_cursor`` until the end.
+    Slugs are returned in the order they are first seen
     (the Data API returns trades newest-first, so a wallet's most
     recently traded market appears first).
-
-    The Data API caps pagination at offset :data:`DATA_API_MAX_OFFSET`
-    (3000). Wallets with more than that many trades will silently miss
-    the oldest end of their trading history.
 
     Args:
         wallet_address: A 0x-prefixed wallet address. Case-insensitive;
@@ -232,30 +228,30 @@ def get_markets_traded_by_wallet(
 
     seen: set[str] = set()
     slugs: list[str] = []
-    offset = 0
+    next_cursor = None
 
-    while offset < DATA_API_MAX_OFFSET:
-        remaining = DATA_API_MAX_OFFSET - offset
-        this_limit = min(page_size, remaining)
+    while True:
+        params = {
+            "user": wallet_address,
+            "limit": page_size,
+        }
+        if next_cursor:
+            params["cursor"] = next_cursor
+
         resp = requests.get(
-            f"{DATA_API_BASE}/trades",
-            params={
-                "user": wallet_address,
-                "limit": this_limit,
-                "offset": offset,
-            },
+            f"{DATA_API_BASE}/v2/trades",  # Use v2 endpoint
+            params=params,
             timeout=timeout,
         )
         resp.raise_for_status()
-        page = resp.json()
+        payload = resp.json()
 
-        if isinstance(page, dict) and "error" in page:
+        # v2 response: {"data": [...trades], "pagination": {"has_more", "next_cursor", ...}}
+        if "error" in payload:
             if verbose:
-                print(
-                    f"[data-api] stopped at offset={offset}: {page['error']}",
-                    flush=True,
-                )
+                print(f"[data-api] error: {payload['error']}", flush=True)
             break
+        page = payload.get("data") or []
         if not page:
             break
 
@@ -265,15 +261,16 @@ def get_markets_traded_by_wallet(
                 seen.add(slug)
                 slugs.append(slug)
 
+        pagination = payload.get("pagination") or {}
+        next_cursor = pagination.get("next_cursor")
         if verbose:
             print(
-                f"[data-api] offset={offset}: {len(page)} trades, "
+                f"[data-api] {len(page)} trades, "
                 f"{len(slugs)} unique slugs so far",
                 flush=True,
             )
 
-        offset += len(page)
-        if len(page) < this_limit:
+        if not (pagination.get("has_more") and next_cursor):
             break
 
     return slugs
